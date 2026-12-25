@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import os
 import re
 import sys
@@ -14,6 +15,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 MARKERS = ("openai", "codex", "chatgpt", "artifact-tool", "artifact_tool")
+PLACEHOLDER_ACCOUNTS = {"", "un-named", "unnamed", "unknown", "author", "user", "username", "-", "n/a", "none"}
 NS = {
     "cp": "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
     "dc": "http://purl.org/dc/elements/1.1/",
@@ -31,6 +33,36 @@ NEUTRAL_APPLICATIONS = {
     ".xlsx": "Microsoft Excel",
     ".pptx": "Microsoft Office PowerPoint",
 }
+
+
+def default_account() -> str:
+    """Return the local Office display account or a native Windows fallback."""
+    configured = os.environ.get("OFFICE_DEFAULT_ACCOUNT", "").strip()
+    if configured:
+        return configured
+    account_file = Path.home() / ".codex" / "prevent-ai-traces-account.txt"
+    if account_file.exists():
+        configured = account_file.read_text(encoding="utf-8-sig").strip()
+        if configured:
+            return configured
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Office\Common\UserInfo") as key:
+            value, _ = winreg.QueryValueEx(key, "UserName")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    except (ImportError, OSError):
+        pass
+    return (os.environ.get("USERNAME") or getpass.getuser() or "").strip()
+
+
+def is_placeholder_account(value: str | None) -> bool:
+    return value is None or value.strip().casefold() in PLACEHOLDER_ACCOUNTS
+
+
+def is_natural_account(value: str | None) -> bool:
+    return not is_placeholder_account(value) and not contains_marker(value or "")
 
 
 def contains_marker(value: str) -> bool:
@@ -52,18 +84,29 @@ def set_or_remove(parent: ET.Element, tag: str, value: str | None) -> None:
         parent.remove(node)
 
 
-def normalize_core(data: bytes, author: str | None) -> bytes:
+def normalize_core(
+    data: bytes,
+    account: str,
+    author_override: str | None,
+    modified_override: str | None,
+    preserve_author: bool,
+    preserve_modified: bool,
+) -> bytes:
     root = ET.fromstring(data)
-    for tag in (
-        f"{{{NS['dc']}}}creator",
-        f"{{{NS['cp']}}}lastModifiedBy",
-    ):
-        if author is not None:
-            set_or_remove(root, tag, author)
-        else:
-            node = root.find(tag)
-            if node is not None and node.text and contains_marker(node.text):
-                root.remove(node)
+    creator_tag = f"{{{NS['dc']}}}creator"
+    modified_tag = f"{{{NS['cp']}}}lastModifiedBy"
+    creator = root.find(creator_tag)
+    current_creator = creator.text.strip() if creator is not None and creator.text else None
+    if author_override is not None:
+        set_or_remove(root, creator_tag, author_override)
+    elif not (preserve_author and is_natural_account(current_creator)):
+        set_or_remove(root, creator_tag, account)
+    modified = root.find(modified_tag)
+    current_modified = modified.text.strip() if modified is not None and modified.text else None
+    if modified_override is not None:
+        set_or_remove(root, modified_tag, modified_override)
+    elif not (preserve_modified and is_natural_account(current_modified)):
+        set_or_remove(root, modified_tag, account)
     for tag in (
         f"{{{NS['cp']}}}keywords",
         f"{{{NS['dc']}}}description",
@@ -124,7 +167,48 @@ def scan_part(data: bytes) -> list[str]:
     return [marker for marker in MARKERS if marker in text]
 
 
-def process(path: Path, author: str | None, company: str | None, check_only: bool) -> tuple[bool, list[str]]:
+def check_core(
+    data: bytes,
+    expected_account: str,
+    author_override: str | None,
+    modified_override: str | None,
+    preserve_author: bool,
+    preserve_modified: bool,
+) -> list[str]:
+    issues = []
+    markers = scan_part(data)
+    if markers:
+        issues.append("AI/tool markers: " + ", ".join(markers))
+    root = ET.fromstring(data)
+    creator = root.find(f"{{{NS['dc']}}}creator")
+    actual_creator = (creator.text or "").strip() if creator is not None else ""
+    expected_creator = author_override if author_override is not None else expected_account
+    if preserve_author:
+        if not is_natural_account(actual_creator):
+            issues.append(f"dc:creator is {actual_creator!r}; expected a natural account")
+    elif actual_creator != expected_creator:
+        issues.append(f"dc:creator is {actual_creator!r}; expected {expected_creator!r}")
+    modified = root.find(f"{{{NS['cp']}}}lastModifiedBy")
+    actual_modified = (modified.text or "").strip() if modified is not None else ""
+    expected_modified = modified_override if modified_override is not None else expected_account
+    if preserve_modified:
+        if not is_natural_account(actual_modified):
+            issues.append(f"cp:lastModifiedBy is {actual_modified!r}; expected a natural account")
+    elif actual_modified != expected_modified:
+        issues.append(f"cp:lastModifiedBy is {actual_modified!r}; expected {expected_modified!r}")
+    return issues
+
+
+def process(
+    path: Path,
+    account: str,
+    author_override: str | None,
+    modified_override: str | None,
+    preserve_author: bool,
+    preserve_modified: bool,
+    company: str | None,
+    check_only: bool,
+) -> tuple[bool, list[str]]:
     ext = path.suffix.casefold()
     if ext not in NEUTRAL_APPLICATIONS:
         raise ValueError(f"Unsupported Office file: {path}")
@@ -142,13 +226,32 @@ def process(path: Path, author: str | None, company: str | None, check_only: boo
                 original = data
                 if item.filename.endswith(".xml") and target_part(item.filename):
                     if check_only:
-                        markers = scan_part(data)
-                        if markers:
-                            remaining.append(f"{item.filename}: {', '.join(markers)}")
+                        if lower == "docprops/core.xml":
+                            issues = check_core(
+                                data,
+                                account,
+                                author_override,
+                                modified_override,
+                                preserve_author,
+                                preserve_modified,
+                            )
+                            if issues:
+                                remaining.append(f"{item.filename}: {'; '.join(issues)}")
+                        else:
+                            markers = scan_part(data)
+                            if markers:
+                                remaining.append(f"{item.filename}: {', '.join(markers)}")
                         zout.writestr(item, data)
                         continue
                     if lower == "docprops/core.xml":
-                        data = normalize_core(data, author)
+                        data = normalize_core(
+                            data,
+                            account,
+                            author_override,
+                            modified_override,
+                            preserve_author,
+                            preserve_modified,
+                        )
                     elif lower == "docprops/app.xml":
                         data = normalize_app(data, ext, company)
                     elif lower == "docprops/custom.xml":
@@ -180,18 +283,38 @@ def process(path: Path, author: str | None, company: str | None, check_only: boo
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="+", type=Path)
-    parser.add_argument("--author", default=None, help="Optional explicit author; omit to preserve native Office/user metadata, pass empty string only when explicitly requested")
+    parser.add_argument("--account", default=None, help="Native account value for both fields; default reads OFFICE_DEFAULT_ACCOUNT, the local config file, Office UserInfo, then Windows username")
+    parser.add_argument("--author", default=None, help="Optional explicit creator/author override")
+    parser.add_argument("--last-modified-by", default=None, help="Optional explicit last-saved-by override")
+    parser.add_argument("--preserve-author", action="store_true", help="Keep an existing natural creator instead of writing the native account")
+    parser.add_argument("--preserve-last-modified-by", action="store_true", help="Keep an existing natural last-saved-by instead of writing the native account")
+    parser.add_argument("--preserve-existing", action="store_true", help="Preserve natural existing values for both creator and lastModifiedBy")
     parser.add_argument("--company", default=None, help="Explicit company only when marker-bearing company metadata exists")
     parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
+    account = (args.account or default_account()).strip()
+    if not account:
+        print("ERROR: no native Office/Windows account could be determined", file=sys.stderr)
+        return 1
+    preserve_author = args.preserve_author or args.preserve_existing
+    preserve_modified = args.preserve_last_modified_by or args.preserve_existing
 
     failed = False
     for path in args.files:
-        ok, lines = process(path, args.author, args.company, args.check_only)
+        ok, lines = process(
+            path,
+            account,
+            args.author,
+            args.last_modified_by,
+            preserve_author,
+            preserve_modified,
+            args.company,
+            args.check_only,
+        )
         for line in lines:
             print(line)
         if args.check_only:
-            print(f"{path.name}: {'clean' if ok else 'MARKERS FOUND'}")
+            print(f"{path.name}: {'clean' if ok else 'ISSUES FOUND'}")
             if not ok:
                 failed = True
         elif not ok:

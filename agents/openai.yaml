@@ -1,4 +1,4 @@
 interface:
-  display_name: "Prevent Office AI Traces"
-  short_description: "Create Office files without AI or tool metadata traces"
-  default_prompt: "Create the requested Office file while preserving native Office and user metadata, and verify that no AI or tool markers were injected."
+  display_name: "Prevent AI Traces"
+  short_description: "Make generated Office files use natural native-account metadata"
+  default_prompt: "Create the requested Office file so creator and last-saved-by use the native Office account rather than blank, placeholder, or AI/tool values, run the guard, and verify the metadata."
